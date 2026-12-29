@@ -67,6 +67,9 @@
         }
 
         /* Leaflet Dark Mode Tweaks */
+        .dark #map:not(.satellite-mode) .leaflet-tile-pane {
+            filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%);
+        }
         .dark .leaflet-popup-content-wrapper,
         .dark .leaflet-popup-tip {
             background-color: #1f2937;
@@ -411,7 +414,9 @@
         }
 
         function getBaseTileLayer() {
+            const mapEl = document.getElementById('map');
             if (showSatellite) {
+                mapEl?.classList.add('satellite-mode');
                 return L.tileLayer(
                     'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
                     {
@@ -420,22 +425,12 @@
                     }
                 );
             }
-            if (isDarkMode) {
-                return L.tileLayer(
-                    'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
-                    {
-                        subdomains: 'abcd',
-                        maxZoom: 20,
-                        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>'
-                    }
-                );
-            }
+            mapEl?.classList.remove('satellite-mode');
             return L.tileLayer(
-                'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
+                'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
                 {
-                    subdomains: 'abcd',
-                    maxZoom: 20,
-                    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>'
+                    maxZoom: 19,
+                    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
                 }
             );
         }
