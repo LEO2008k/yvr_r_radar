@@ -1,0 +1,87 @@
+# Isolated rootless Podman stack for YVR Rideshare Radar on Raspberry Pi 5.
+# Zero Google Maps / Geocoding / Roads APIs — 100% free OpenStreetMap/Leaflet.
+# Database runs on internal-only bridge (yvrr_internal) with NO host port exposed.
+# Edge proxy (Caddy Let's Encrypt) and Prometheus/Blackbox connect via dedicated yvrr_edge network.
+# Service names are explicitly prefixed (yvrr-postgres, yvrr-backend) to prevent any DNS alias collision with other stacks.
+
+name: yvrr
+
+services:
+  yvrr-postgres:
+    image: docker.io/library/postgres:16-alpine
+    container_name: yvrr-postgres
+    restart: unless-stopped
+    read_only: true
+    pids_limit: 128
+    mem_limit: 256m
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /run/postgresql:rw,noexec,nosuid,size=32m
+      - /tmp:rw,noexec,nosuid,size=64m
+    networks:
+      - yvrr_internal
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-events_db}
+      POSTGRES_USER: ${POSTGRES_USER:-yvrr}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set strong POSTGRES_PASSWORD in .env}
+    volumes:
+      - yvrr_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-yvrr} -d ${POSTGRES_DB:-events_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  yvrr-backend:
+    build:
+      context: ../../backend
+      dockerfile: Containerfile
+    image: localhost/yvrr-backend:latest
+    container_name: yvrr-backend
+    restart: unless-stopped
+    read_only: true
+    pids_limit: 128
+    mem_limit: 512m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    networks:
+      - yvrr_internal
+      - yvrr_edge
+    depends_on:
+      yvrr-postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-yvrr}:${POSTGRES_PASSWORD}@yvrr-postgres:5432/${POSTGRES_DB:-events_db}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set strong ADMIN_PASSWORD in .env}
+      SESSION_SECRET: ${SESSION_SECRET:?Set 64-char random SESSION_SECRET in .env}
+      ENABLE_API_DOCS: ${ENABLE_API_DOCS:-false}
+      CAPTCHA_SECRET: ${CAPTCHA_SECRET:-}
+      CAPTCHA_SITE_KEY: ${CAPTCHA_SITE_KEY:-}
+      YVRR_LOG_DIR: /var/log/yvrr
+    ports:
+      # Strictly LAN management IP for pre-DNS testing — NEVER exposed on public end0.2!
+      - "${LAN_BIND_IP:-192.168.4.10}:${LAN_PORT:-8088}:8000"
+    volumes:
+      - ../logs/backend:/var/log/yvrr:rw,z
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+networks:
+  yvrr_internal:
+    name: yvrr_internal
+    internal: true
+  yvrr_edge:
+    name: yvrr_edge
+
+volumes:
+  yvrr_pg_data:

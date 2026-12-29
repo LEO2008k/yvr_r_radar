@@ -1,4 +1,6 @@
 .env
+deploy/podman/.env
+deploy/logs/
 __pycache__/
 *.pyc
 postgres_data/

@@ -1,71 +1,79 @@
 from fastapi import FastAPI, Request, Form, Depends, HTTPException, status
-from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, PlainTextResponse
 from fastapi.templating import Jinja2Templates
 import httpx
-from bs4 import BeautifulSoup
 import os
-import json
+import hmac
+import math
+import time as time_mod
+import threading
 from datetime import datetime, date, time, timedelta
+from sqlalchemy import text, func
 from database import SessionLocal, engine
 from models import Event, ScrapeLog, ApiStatus, ScraperStatus, LocationHistory, Base
 from starlette.middleware.sessions import SessionMiddleware
 from apscheduler.schedulers.background import BackgroundScheduler
 from run_scrapers import scrape_all
 from contextlib import asynccontextmanager
-import urllib.parse
-import math
-import urllib.parse
 from pydantic import BaseModel
 from typing import Optional
+from metrics import (
+    record_http_request,
+    record_login_attempt,
+    record_security_event,
+    log_security_jsonl,
+    render_prometheus_metrics,
+)
+
 
 class MobileLocation(BaseModel):
     lat: float
     lng: float
     device_type: Optional[str] = "mobile"
 
+
 latest_mobile_location = {
     "lat": None,
     "lng": None,
     "updated_at": None,
-    "device_type": "mobile"
+    "device_type": "mobile",
 }
+
 
 def check_api_health():
     db = SessionLocal()
     try:
+        # Remove obsolete paid Google Geocoding health record if present
+        db.query(ApiStatus).filter(ApiStatus.api_name == "Google Geocoding").delete()
+
         checks = {
-            "Google Geocoding": {"url": None, "type": "google"},
-            "Luma": {"url": "https://lu.ma/vancouver", "type": "http"},
-            "Meetup": {"url": "https://www.meetup.com/find/?location=ca--bc--Vancouver&source=EVENTS", "type": "http"},
-            "AllEvents": {"url": "https://allevents.in/vancouver/all", "type": "http"}
+            "OSM Nominatim (Free)": {
+                "url": "https://nominatim.openstreetmap.org/status.php",
+                "type": "http",
+            },
+            "Meetup": {
+                "url": "https://www.meetup.com/find/?location=ca--bc--Vancouver&source=EVENTS",
+                "type": "http",
+            },
+            "AllEvents": {
+                "url": "https://allevents.in/vancouver/all",
+                "type": "http",
+            },
         }
-        
+
         for name, info in checks.items():
             is_healthy = 1
             error_msg = None
-            
+
             try:
-                if info["type"] == "google":
-                    api_key = os.getenv("GEOCODING_API_KEY") or os.getenv("GOOGLE_MAPS_API_KEY")
-                    if not api_key or api_key == "YOUR_API_KEY_HERE":
-                        raise Exception("Missing GEOCODING_API_KEY")
-                    search_address = "Vancouver, BC, Canada"
-                    url = f"https://maps.googleapis.com/maps/api/geocode/json?address={urllib.parse.quote(search_address)}&key={api_key}"
-                    with httpx.Client() as client:
-                        resp = client.get(url, timeout=10.0)
-                        data = resp.json()
-                        if data.get("status") != "OK":
-                            raise Exception(f"Google API Error: {data.get('status')} - {data.get('error_message', '')}")
-                else:
-                    headers = {"User-Agent": "Mozilla/5.0"}
-                    with httpx.Client(headers=headers, follow_redirects=True) as client:
-                        resp = client.get(info["url"], timeout=15.0)
-                        resp.raise_for_status()
+                headers = {"User-Agent": "YVR-Rideshare-Radar/2.0 (self-hosted personal app)"}
+                with httpx.Client(headers=headers, follow_redirects=True) as client:
+                    resp = client.get(info["url"], timeout=15.0)
+                    resp.raise_for_status()
             except Exception as e:
                 is_healthy = 0
                 error_msg = str(e)
-                
-            # Update DB
+
             status_record = db.query(ApiStatus).filter(ApiStatus.api_name == name).first()
             now = datetime.utcnow()
             if status_record:
@@ -80,7 +88,7 @@ def check_api_health():
                     is_healthy=is_healthy,
                     last_checked=now,
                     last_status_change=now,
-                    error_message=error_msg
+                    error_message=error_msg,
                 )
                 db.add(new_status)
         db.commit()
@@ -89,103 +97,306 @@ def check_api_health():
     finally:
         db.close()
 
+
+def _initial_background_sync():
+    try:
+        scrape_all()
+    except Exception as e:
+        print(f"Initial scrape failed: {e}")
+    try:
+        check_api_health()
+    except Exception as e:
+        print(f"Initial health check failed: {e}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Start the scheduler when app starts
     scheduler = BackgroundScheduler()
-    scheduler.add_job(scrape_all, 'interval', hours=12)
-    scheduler.add_job(check_api_health, 'interval', minutes=15)
+    scheduler.add_job(scrape_all, "interval", hours=12)
+    scheduler.add_job(check_api_health, "interval", minutes=60)
     scheduler.start()
-    
-    # Run once at startup as well
-    scrape_all()
-    check_api_health()
-    
+
+    # Run initial scrape & health check in background so HTTP server starts immediately
+    threading.Thread(target=_initial_background_sync, daemon=True).start()
+
     yield
-    # Shutdown the scheduler when app stops
     scheduler.shutdown()
 
-# Ensure all tables are created
+
 Base.metadata.create_all(bind=engine)
 
-app = FastAPI(title="YVR Radar", version="1.0.0", lifespan=lifespan)
-app.add_middleware(SessionMiddleware, secret_key=os.getenv("SESSION_SECRET", "super-secret-key"))
+ENABLE_API_DOCS = os.getenv("ENABLE_API_DOCS", "false").lower() == "true"
+
+app = FastAPI(
+    title="YVR Radar",
+    version="2.0.0",
+    lifespan=lifespan,
+    docs_url="/docs" if ENABLE_API_DOCS else None,
+    redoc_url="/redoc" if ENABLE_API_DOCS else None,
+    openapi_url="/openapi.json" if ENABLE_API_DOCS else None,
+)
+
+SESSION_SECRET = os.getenv("SESSION_SECRET", "change-me-in-production-env")
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SESSION_SECRET,
+    same_site="lax",
+    https_only=False,  # Dynamically upgraded to Secure when X-Forwarded-Proto == https
+)
+
 templates = Jinja2Templates(directory="templates")
 
-failed_attempts = {}
+# IP-based brute-force protection: 12 failed attempts -> 1 hour ban
+_AUTH_LOCK = threading.Lock()
+failed_attempts: dict[str, int] = {}
+banned_until: dict[str, float] = {}
+MAX_FAILED_ATTEMPTS = 12
+BAN_DURATION_SECONDS = 3600
 
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin")
 CAPTCHA_SECRET = os.getenv("CAPTCHA_SECRET", "")
-GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "YOUR_API_KEY_HERE")
+CAPTCHA_SITE_KEY = os.getenv("CAPTCHA_SITE_KEY", "")
+
+
+def _get_client_ip(request: Request) -> str:
+    # Caddy overwrites X-Real-IP with authoritative TCP remote peer IP
+    real_ip = request.headers.get("X-Real-IP")
+    if real_ip:
+        return real_ip.strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _active_ban_count() -> int:
+    now = time_mod.monotonic()
+    with _AUTH_LOCK:
+        expired = [ip for ip, ts in banned_until.items() if ts <= now]
+        for ip in expired:
+            banned_until.pop(ip, None)
+            failed_attempts.pop(ip, None)
+        return len(banned_until)
+
+
+@app.middleware("http")
+async def metrics_and_security_middleware(request: Request, call_next):
+    start = time_mod.perf_counter()
+    response = await call_next(request)
+    duration = time_mod.perf_counter() - start
+    record_http_request(request.method, request.url.path, response.status_code, duration)
+
+    # Upgrade session cookie with Secure flag when served behind HTTPS reverse proxy
+    if request.headers.get("x-forwarded-proto") == "https":
+        set_cookies = response.headers.getlist("set-cookie")
+        if set_cookies:
+            del response.headers["set-cookie"]
+            for cookie in set_cookies:
+                if "secure" not in cookie.lower():
+                    cookie = f"{cookie}; Secure"
+                response.headers.append("set-cookie", cookie)
+
+    return response
+
+
+@app.get("/api/health", include_in_schema=False)
+async def health_check():
+    db = SessionLocal()
+    try:
+        db.execute(text("SELECT 1"))
+        return JSONResponse(content={"status": "ok", "service": "yvr-radar", "db": "ok"})
+    except Exception as e:
+        return JSONResponse(
+            content={"status": "degraded", "service": "yvr-radar", "db": str(e)},
+            status_code=503,
+        )
+    finally:
+        db.close()
+
+
+@app.get("/internal/metrics", include_in_schema=False)
+async def internal_metrics():
+    db = SessionLocal()
+    db_up = 0
+    events_by_source: dict[str, int] = {}
+    events_today = 0
+    location_points = 0
+    scraper_health: list[tuple[str, int, int]] = []
+    try:
+        db.execute(text("SELECT 1"))
+        db_up = 1
+
+        rows = db.query(Event.source, func.count(Event.id)).group_by(Event.source).all()
+        for src, cnt in rows:
+            events_by_source[src or "unknown"] = int(cnt)
+
+        today = date.today()
+        start_of_day = datetime.combine(today, time.min)
+        end_of_day = datetime.combine(today, time.max)
+        events_today = db.query(Event).filter(Event.time >= start_of_day, Event.time <= end_of_day).count()
+        location_points = db.query(LocationHistory).count()
+
+        scraper_rows = (
+            db.query(ScraperStatus)
+            .order_by(ScraperStatus.scraper_name, ScraperStatus.last_run.desc())
+            .all()
+        )
+        seen = set()
+        for st in scraper_rows:
+            if st.scraper_name not in seen:
+                seen.add(st.scraper_name)
+                scraper_health.append(
+                    (st.scraper_name, 1 if st.status == "SUCCESS" else 0, int(st.events_found or 0))
+                )
+    except Exception as e:
+        print(f"Metrics DB query error: {e}")
+    finally:
+        db.close()
+
+    content = render_prometheus_metrics(
+        active_banned_ips=_active_ban_count(),
+        db_up=db_up,
+        events_by_source=events_by_source,
+        events_today=events_today,
+        location_points=location_points,
+        scraper_health=scraper_health,
+    )
+    return PlainTextResponse(content=content, media_type="text/plain; version=0.0.4; charset=utf-8")
+
 
 @app.get("/", response_class=HTMLResponse)
 async def read_root(request: Request):
     if not request.session.get("authenticated"):
         return RedirectResponse(url="/login", status_code=status.HTTP_302_FOUND)
-        
-    return templates.TemplateResponse(
-        request=request, 
-        name="index.html", 
-        context={"GOOGLE_MAPS_API_KEY": GOOGLE_MAPS_API_KEY}
-    )
+
+    return templates.TemplateResponse(request=request, name="index.html", context={})
+
 
 @app.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request):
-    return """
+    turnstile_script = ""
+    turnstile_widget = ""
+    if CAPTCHA_SITE_KEY and CAPTCHA_SECRET and CAPTCHA_SECRET != "your_turnstile_secret_key":
+        turnstile_script = '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>'
+        turnstile_widget = f'<div class="cf-turnstile mb-6" data-sitekey="{CAPTCHA_SITE_KEY}"></div>'
+
+    return f"""
     <!DOCTYPE html>
     <html lang="en">
     <head>
         <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <title>Login - YVR Radar</title>
         <script src="https://cdn.tailwindcss.com"></script>
-        <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+        {turnstile_script}
     </head>
-    <body class="bg-gray-900 text-white flex items-center justify-center h-screen">
-        <form method="post" action="/login" class="bg-gray-800 p-8 rounded-lg shadow-lg w-96">
-            <h2 class="text-2xl font-bold mb-6 text-center text-emerald-400">Secure Login</h2>
+    <body class="bg-gray-900 text-white flex items-center justify-center min-h-screen p-4">
+        <form method="post" action="/login" class="bg-gray-800 p-8 rounded-xl shadow-2xl border border-gray-700 w-full max-w-sm">
+            <h2 class="text-2xl font-bold mb-2 text-center text-emerald-400">YVR Radar Login</h2>
+            <p class="text-xs text-center text-gray-400 mb-6">Self-Hosted OpenStreetMap Edition</p>
             <div class="mb-4">
-                <label class="block text-gray-400 mb-2">Username</label>
-                <input type="text" name="username" class="w-full p-2 rounded bg-gray-700 border border-gray-600 focus:border-emerald-500 outline-none text-white">
+                <label class="block text-gray-400 text-sm mb-2">Username</label>
+                <input type="text" name="username" autocomplete="username" required class="w-full p-2.5 rounded-lg bg-gray-700 border border-gray-600 focus:border-emerald-500 outline-none text-white">
             </div>
             <div class="mb-6">
-                <label class="block text-gray-400 mb-2">Password</label>
-                <input type="password" name="password" class="w-full p-2 rounded bg-gray-700 border border-gray-600 focus:border-emerald-500 outline-none text-white">
+                <label class="block text-gray-400 text-sm mb-2">Password</label>
+                <input type="password" name="password" autocomplete="current-password" required class="w-full p-2.5 rounded-lg bg-gray-700 border border-gray-600 focus:border-emerald-500 outline-none text-white">
             </div>
-            <div class="cf-turnstile mb-6" data-sitekey="1x00000000000000000000AA"></div>
-            <button type="submit" class="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2 px-4 rounded">Sign In</button>
+            {turnstile_widget}
+            <button type="submit" class="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2.5 px-4 rounded-lg transition-colors">Sign In</button>
         </form>
     </body>
     </html>
     """
 
+
 @app.post("/login")
-async def do_login(request: Request, username: str = Form(...), password: str = Form(...), cf_turnstile_response: str = Form(None)):
-    client_ip = request.client.host
-    if failed_attempts.get(client_ip, 0) >= 12:
-        raise HTTPException(status_code=403, detail="Too many failed attempts. Your IP is blocked.")
-    if username == ADMIN_USERNAME and password == ADMIN_PASSWORD:
-        failed_attempts[client_ip] = 0
+async def do_login(
+    request: Request,
+    username: str = Form(...),
+    password: str = Form(...),
+    cf_turnstile_response: str = Form(None, alias="cf-turnstile-response"),
+):
+    client_ip = _get_client_ip(request)
+    now = time_mod.monotonic()
+
+    with _AUTH_LOCK:
+        ban_exp = banned_until.get(client_ip)
+        if ban_exp and ban_exp > now:
+            record_login_attempt("locked")
+            record_security_event("banned_blocked")
+            log_security_jsonl("login_blocked", level="warning", ip=client_ip, username=username)
+            raise HTTPException(status_code=403, detail="Too many failed attempts. Your IP is temporarily blocked.")
+        elif ban_exp and ban_exp <= now:
+            banned_until.pop(client_ip, None)
+            failed_attempts.pop(client_ip, None)
+
+    # Validate Cloudflare Turnstile if real credentials are configured
+    if CAPTCHA_SECRET and CAPTCHA_SECRET != "your_turnstile_secret_key" and CAPTCHA_SITE_KEY:
+        if not cf_turnstile_response:
+            record_login_attempt("invalid_credentials")
+            raise HTTPException(status_code=400, detail="CAPTCHA verification required.")
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                verify_resp = await client.post(
+                    "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+                    data={
+                        "secret": CAPTCHA_SECRET,
+                        "response": cf_turnstile_response,
+                        "remoteip": client_ip,
+                    },
+                )
+                verify_data = verify_resp.json()
+                if not verify_data.get("success"):
+                    record_login_attempt("invalid_credentials")
+                    log_security_jsonl("captcha_failed", level="warning", ip=client_ip)
+                    raise HTTPException(status_code=403, detail="CAPTCHA verification failed.")
+        except HTTPException:
+            raise
+        except Exception as e:
+            print(f"Turnstile verify error: {e}")
+
+    user_ok = hmac.compare_digest(username.encode("utf-8"), ADMIN_USERNAME.encode("utf-8"))
+    pass_ok = hmac.compare_digest(password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8"))
+
+    if user_ok and pass_ok:
+        with _AUTH_LOCK:
+            failed_attempts.pop(client_ip, None)
+            banned_until.pop(client_ip, None)
         request.session["authenticated"] = True
+        record_login_attempt("success")
+        log_security_jsonl("login_success", level="info", ip=client_ip, username=username)
         return RedirectResponse(url="/", status_code=status.HTTP_302_FOUND)
-    else:
-        failed_attempts[client_ip] = failed_attempts.get(client_ip, 0) + 1
-        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    with _AUTH_LOCK:
+        attempts = failed_attempts.get(client_ip, 0) + 1
+        failed_attempts[client_ip] = attempts
+        if attempts >= MAX_FAILED_ATTEMPTS:
+            banned_until[client_ip] = now + BAN_DURATION_SECONDS
+            record_security_event("ip_banned")
+            log_security_jsonl("ip_banned", level="error", ip=client_ip, username=username, attempts=attempts)
+
+    record_login_attempt("invalid_credentials")
+    log_security_jsonl("login_failed", level="warning", ip=client_ip, username=username, attempts=attempts)
+    raise HTTPException(status_code=401, detail="Invalid credentials")
+
+
+@app.post("/logout")
+async def logout(request: Request):
+    request.session.clear()
+    return RedirectResponse(url="/login", status_code=status.HTTP_302_FOUND)
+
 
 def require_auth(request: Request):
     if not request.session.get("authenticated"):
         raise HTTPException(status_code=401, detail="Not authenticated")
 
+
 @app.get("/api/events", dependencies=[Depends(require_auth)])
 async def get_events():
     db = SessionLocal()
     try:
-        # Get all events (the database automatically prunes events older than 30 days)
         events = db.query(Event).all()
-        
         results = []
         for ev in events:
-            # Return full ISO format string so frontend can parse dates
             time_str = ev.time.isoformat()
             end_time_str = ev.end_time.isoformat() if ev.end_time else None
             results.append({
@@ -199,46 +410,44 @@ async def get_events():
                 "source": ev.source,
                 "attendees_count": ev.attendees_count,
                 "event_url": ev.event_url,
-                "delay_minutes": ev.delay_minutes
+                "delay_minutes": ev.delay_minutes,
             })
         return JSONResponse(content=results)
     finally:
         db.close()
 
+
 @app.post("/api/location", dependencies=[Depends(require_auth)])
 async def update_location(loc: MobileLocation):
-    # Update global state for quick latest poll
     latest_mobile_location["lat"] = loc.lat
     latest_mobile_location["lng"] = loc.lng
     latest_mobile_location["device_type"] = loc.device_type
     now = datetime.now()
     latest_mobile_location["updated_at"] = now.isoformat()
-    
-    # Save to database history
+
     db = SessionLocal()
     try:
-        new_loc = LocationHistory(
-            lat=loc.lat,
-            lng=loc.lng,
-            timestamp=now
-        )
+        new_loc = LocationHistory(lat=loc.lat, lng=loc.lng, timestamp=now)
         db.add(new_loc)
-        
-        # Prune history older than 1 year to keep DB manageable
         cutoff = now - timedelta(days=365)
         db.query(LocationHistory).filter(LocationHistory.timestamp < cutoff).delete()
         db.commit()
     finally:
         db.close()
-        
+
     return {"status": "ok"}
+
 
 @app.get("/api/location", dependencies=[Depends(require_auth)])
 async def get_location():
     return JSONResponse(content=latest_mobile_location)
 
+
 @app.get("/api/location/history", dependencies=[Depends(require_auth)])
-async def get_location_history(range_type: str = "day", snap: bool = False):
+async def get_location_history(range_type: str = "day"):
+    """
+    Returns distance-filtered GPS location history (100% local, zero Google Roads API calls).
+    """
     db = SessionLocal()
     try:
         now = datetime.now()
@@ -248,100 +457,50 @@ async def get_location_history(range_type: str = "day", snap: bool = False):
             cutoff = now - timedelta(days=30)
         elif range_type == "year":
             cutoff = now - timedelta(days=365)
-        else: # default to day
+        else:
             cutoff = now - timedelta(hours=24)
-            
-        history = db.query(LocationHistory).filter(
-            LocationHistory.timestamp >= cutoff
-        ).order_by(LocationHistory.timestamp.asc()).all()
-        
-        results = [
-            {
-                "lat": h.lat,
-                "lng": h.lng,
-                "timestamp": h.timestamp.isoformat()
-            }
-            for h in history
-        ]
 
-        # Prefer GEOCODING_API_KEY for backend requests to avoid HTTP referrer restrictions
-        backend_api_key = os.getenv("GEOCODING_API_KEY") or GOOGLE_MAPS_API_KEY
+        history = (
+            db.query(LocationHistory)
+            .filter(LocationHistory.timestamp >= cutoff)
+            .order_by(LocationHistory.timestamp.asc())
+            .all()
+        )
 
-        if snap and backend_api_key and backend_api_key != "YOUR_API_KEY_HERE":
-            def haversine(lat1, lon1, lat2, lon2):
-                R = 6371000
-                phi1, phi2 = math.radians(lat1), math.radians(lat2)
-                dphi = math.radians(lat2 - lat1)
-                dlambda = math.radians(lon2 - lon1)
-                a = math.sin(dphi/2)**2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda/2)**2
-                return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+        def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+            r = 6371000.0
+            phi1, phi2 = math.radians(lat1), math.radians(lat2)
+            dphi = math.radians(lat2 - lat1)
+            dlambda = math.radians(lon2 - lon1)
+            a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+            return r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
-            filtered = []
-            last_pt = None
-            for pt in results:
-                if not last_pt:
-                    filtered.append(pt)
-                    last_pt = pt
-                else:
-                    dist = haversine(last_pt["lat"], last_pt["lng"], pt["lat"], pt["lng"])
-                    if dist > 50:
-                        filtered.append(pt)
-                        last_pt = pt
-            
-            # Google Roads API allows max 100 points per request
-            snapped_results = []
-            chunk_size = 100
-            
-            async with httpx.AsyncClient() as client:
-                for i in range(0, len(filtered), chunk_size):
-                    chunk = filtered[i:i+chunk_size]
-                    path_str = "|".join([f"{pt['lat']},{pt['lng']}" for pt in chunk])
-                    
-                    url = f"https://roads.googleapis.com/v1/snapToRoads?path={path_str}&interpolate=true&key={backend_api_key}"
-                    try:
-                        resp = await client.get(url, timeout=10.0)
-                        if resp.status_code == 200:
-                            data = resp.json()
-                            if "snappedPoints" in data:
-                                for sp in data["snappedPoints"]:
-                                    loc = sp["location"]
-                                    orig_idx = sp.get("originalIndex")
-                                    # If it's an interpolated point, we don't have an exact timestamp
-                                    ts = chunk[orig_idx]["timestamp"] if orig_idx is not None and orig_idx < len(chunk) else None
-                                    snapped_results.append({
-                                        "lat": loc["latitude"],
-                                        "lng": loc["longitude"],
-                                        "timestamp": ts
-                                    })
-                    except Exception as e:
-                        print("Error snapping to roads:", e)
-                        
-            # If snapping worked and returned points, use them
-            if snapped_results:
-                results = snapped_results
+        filtered = []
+        last_pt = None
+        for h in history:
+            pt = {"lat": h.lat, "lng": h.lng, "timestamp": h.timestamp.isoformat()}
+            if last_pt is None or haversine(last_pt["lat"], last_pt["lng"], pt["lat"], pt["lng"]) > 50:
+                filtered.append(pt)
+                last_pt = pt
 
-        return JSONResponse(content=results)
+        return JSONResponse(content=filtered)
     finally:
         db.close()
+
 
 @app.get("/stats", response_class=HTMLResponse)
 async def read_stats(request: Request):
     if not request.session.get("authenticated"):
         return RedirectResponse(url="/login", status_code=status.HTTP_302_FOUND)
-        
-    return templates.TemplateResponse(
-        request=request, 
-        name="stats.html", 
-        context={}
-    )
+
+    return templates.TemplateResponse(request=request, name="stats.html", context={})
+
 
 @app.get("/api/stats", dependencies=[Depends(require_auth)])
 async def get_stats():
     db = SessionLocal()
     try:
         logs = db.query(ScrapeLog).order_by(ScrapeLog.timestamp.desc()).limit(10).all()
-        
-        # Today's events count
         today = date.today()
         start_of_day = datetime.combine(today, time.min)
         end_of_day = datetime.combine(today, time.max)
@@ -354,68 +513,71 @@ async def get_stats():
                     "timestamp": log.timestamp.isoformat(),
                     "total_found": log.total_found,
                     "online_filtered": log.online_filtered,
-                    "saved_to_db": log.saved_to_db
+                    "saved_to_db": log.saved_to_db,
                 }
                 for log in logs
-            ]
+            ],
         })
     finally:
         db.close()
+
 
 @app.get("/status", response_class=HTMLResponse)
 async def read_status(request: Request):
     if not request.session.get("authenticated"):
         return RedirectResponse(url="/login", status_code=status.HTTP_302_FOUND)
-        
+
     db = SessionLocal()
     try:
-        scraper_statuses = db.query(ScraperStatus).order_by(ScraperStatus.scraper_name, ScraperStatus.last_run.desc()).all()
-        # Get latest for each scraper
+        scraper_statuses = (
+            db.query(ScraperStatus)
+            .order_by(ScraperStatus.scraper_name, ScraperStatus.last_run.desc())
+            .all()
+        )
         latest_statuses = {}
         for st in scraper_statuses:
             if st.scraper_name not in latest_statuses:
                 latest_statuses[st.scraper_name] = st
-                
+
         return templates.TemplateResponse(
-            request=request, 
-            name="status.html", 
-            context={
-                "scraper_statuses": list(latest_statuses.values())
-            }
+            request=request,
+            name="status.html",
+            context={"scraper_statuses": list(latest_statuses.values())},
         )
     finally:
         db.close()
+
 
 @app.get("/api/status", dependencies=[Depends(require_auth)])
 async def get_status():
     db = SessionLocal()
     try:
-        # DB check (if we get here, DB connection works)
         db_status = True
-        
-        # Last Cron job check
         last_log = db.query(ScrapeLog).order_by(ScrapeLog.timestamp.desc()).first()
         last_sync_time = last_log.timestamp.isoformat() if last_log else None
-        
+
         cron_status = False
-        import datetime as dt
         if last_log:
-            time_diff = dt.datetime.utcnow() - last_log.timestamp
-            cron_status = time_diff.total_seconds() < 86400 # 24 hours
-            
-        # Get all API statuses
+            time_diff = datetime.utcnow() - last_log.timestamp
+            cron_status = time_diff.total_seconds() < 86400
+
         apis = db.query(ApiStatus).all()
-        api_list = []
-        for api in apis:
-            api_list.append({
+        api_list = [
+            {
                 "api_name": api.api_name,
                 "is_healthy": bool(api.is_healthy),
                 "last_checked": api.last_checked.isoformat() if api.last_checked else None,
                 "last_status_change": api.last_status_change.isoformat() if api.last_status_change else None,
-                "error_message": api.error_message
-            })
-            
-        scraper_statuses = db.query(ScraperStatus).order_by(ScraperStatus.scraper_name, ScraperStatus.last_run.desc()).all()
+                "error_message": api.error_message,
+            }
+            for api in apis
+        ]
+
+        scraper_statuses = (
+            db.query(ScraperStatus)
+            .order_by(ScraperStatus.scraper_name, ScraperStatus.last_run.desc())
+            .all()
+        )
         latest_statuses = {}
         for st in scraper_statuses:
             if st.scraper_name not in latest_statuses:
@@ -424,109 +586,38 @@ async def get_status():
                     "status": st.status,
                     "last_run": st.last_run.isoformat() if st.last_run else None,
                     "events_found": st.events_found,
-                    "error_message": st.error_message
+                    "error_message": st.error_message,
                 }
-            
+
         return JSONResponse(content={
             "db_status": db_status,
             "cron_status": cron_status,
             "last_sync_time": last_sync_time,
             "api_statuses": api_list,
-            "scraper_statuses": list(latest_statuses.values())
+            "scraper_statuses": list(latest_statuses.values()),
         })
     except Exception as e:
         return JSONResponse(content={"error": str(e)}, status_code=500)
     finally:
         db.close()
 
-@app.post("/api/scrape/luma")
-async def scrape_luma():
-    url = "https://lu.ma/vancouver"
-    async with httpx.AsyncClient(headers={"User-Agent": "Mozilla/5.0"}) as client:
-        try:
-            response = await client.get(url, follow_redirects=True)
-            soup = BeautifulSoup(response.text, 'html.parser')
-            next_data = soup.find('script', id='__NEXT_DATA__')
-            if next_data:
-                data = json.loads(next_data.string)
-                return {"status": "success", "message": "Parsed Next.js data", "bytes_length": len(next_data.string)}
-            else:
-                return {"status": "warning", "message": "Could not find __NEXT_DATA__ script tag on lu.ma"}
-        except Exception as e:
-            return {"status": "error", "message": str(e)}
 
-@app.post("/api/scrape/ferries")
+@app.post("/api/scrape/ferries", dependencies=[Depends(require_auth)])
 async def scrape_ferries():
     from scrapers.bcferries import BCFerriesScraper
+
     db = SessionLocal()
     scraper_name = "BCFerriesScraper"
     try:
         scraper = BCFerriesScraper()
         ferry_events = scraper.scrape()
-        
-        # Delete existing ferry events for the future to avoid duplicates
-        # Actually, let's just delete all BCFerries events and replace them, since it generates current data
         db.query(Event).filter(Event.source == "BCFerries").delete()
-        
+
         saved_count = 0
         for ev in ferry_events:
             time_dt = datetime.strptime(ev["time"], "%Y-%m-%d %H:%M")
             end_time_dt = datetime.strptime(ev["end_time"], "%Y-%m-%d %H:%M") if ev.get("end_time") else None
-            
-            db_event = Event(
-                title=ev["title"],
-                time=time_dt,
-                end_time=end_time_dt,
-                lat=ev["lat"],
-                lng=ev["lng"],
-                address=ev["address"],
-                source=ev["source"],
-                attendees_count=ev.get("attendees_count", 0),
-                event_url=ev.get("event_url", "")
-            )
-            db.add(db_event)
-            saved_count += 1
-            
-        status_entry = ScraperStatus(
-            scraper_name=scraper_name,
-            status="SUCCESS",
-            events_found=saved_count,
-            error_message=None
-        )
-        db.add(status_entry)
-        db.commit()
-        return {"status": "success", "message": f"Scraped and saved {saved_count} ferry events."}
-    except Exception as e:
-        db.rollback()
-        status_entry = ScraperStatus(
-            scraper_name=scraper_name,
-            status="ERROR",
-            events_found=0,
-            error_message=str(e)
-        )
-        db.add(status_entry)
-        db.commit()
-        return {"status": "error", "message": str(e)}
-    finally:
-        db.close()
-
-@app.post("/api/scrape/trains")
-async def scrape_trains():
-    from scrapers.trains import TrainsScraper
-    db = SessionLocal()
-    scraper_name = "TrainsScraper"
-    try:
-        scraper = TrainsScraper()
-        train_events = scraper.scrape()
-        
-        db.query(Event).filter(Event.source == "Train").delete()
-        
-        saved_count = 0
-        for ev in train_events:
-            time_dt = datetime.strptime(ev["time"], "%Y-%m-%d %H:%M")
-            end_time_dt = datetime.strptime(ev["end_time"], "%Y-%m-%d %H:%M") if ev.get("end_time") else None
-            
-            db_event = Event(
+            db.add(Event(
                 title=ev["title"],
                 time=time_dt,
                 end_time=end_time_dt,
@@ -536,51 +627,37 @@ async def scrape_trains():
                 source=ev["source"],
                 attendees_count=ev.get("attendees_count", 0),
                 event_url=ev.get("event_url", ""),
-                delay_minutes=ev.get("delay_minutes", 0)
-            )
-            db.add(db_event)
+            ))
             saved_count += 1
-            
-        status_entry = ScraperStatus(
-            scraper_name=scraper_name,
-            status="SUCCESS",
-            events_found=saved_count,
-            error_message=None
-        )
-        db.add(status_entry)
+
+        db.add(ScraperStatus(scraper_name=scraper_name, status="SUCCESS", events_found=saved_count, error_message=None))
         db.commit()
-        return {"status": "success", "message": f"Scraped and saved {saved_count} train events."}
+        return {"status": "success", "message": f"Scraped and saved {saved_count} ferry events."}
     except Exception as e:
         db.rollback()
-        status_entry = ScraperStatus(
-            scraper_name=scraper_name,
-            status="ERROR",
-            events_found=0,
-            error_message=str(e)
-        )
-        db.add(status_entry)
+        db.add(ScraperStatus(scraper_name=scraper_name, status="ERROR", events_found=0, error_message=str(e)))
         db.commit()
         return {"status": "error", "message": str(e)}
     finally:
         db.close()
 
-@app.post("/api/scrape/afterparties")
-async def scrape_afterparties():
-    from scrapers.afterparties import AfterpartiesScraper
+
+@app.post("/api/scrape/trains", dependencies=[Depends(require_auth)])
+async def scrape_trains():
+    from scrapers.trains import TrainsScraper
+
     db = SessionLocal()
-    scraper_name = "AfterpartiesScraper"
+    scraper_name = "TrainsScraper"
     try:
-        scraper = AfterpartiesScraper()
-        events = scraper.scrape()
-        
-        db.query(Event).filter(Event.source == "Afterparty").delete()
-        
+        scraper = TrainsScraper()
+        train_events = scraper.scrape()
+        db.query(Event).filter(Event.source == "Train").delete()
+
         saved_count = 0
-        for ev in events:
+        for ev in train_events:
             time_dt = datetime.strptime(ev["time"], "%Y-%m-%d %H:%M")
             end_time_dt = datetime.strptime(ev["end_time"], "%Y-%m-%d %H:%M") if ev.get("end_time") else None
-            
-            db_event = Event(
+            db.add(Event(
                 title=ev["title"],
                 time=time_dt,
                 end_time=end_time_dt,
@@ -589,29 +666,57 @@ async def scrape_afterparties():
                 address=ev["address"],
                 source=ev["source"],
                 attendees_count=ev.get("attendees_count", 0),
-                event_url=ev.get("event_url", "")
-            )
-            db.add(db_event)
+                event_url=ev.get("event_url", ""),
+                delay_minutes=ev.get("delay_minutes", 0),
+            ))
             saved_count += 1
-            
-        status_entry = ScraperStatus(
-            scraper_name=scraper_name,
-            status="SUCCESS",
-            events_found=saved_count,
-            error_message=None
-        )
-        db.add(status_entry)
+
+        db.add(ScraperStatus(scraper_name=scraper_name, status="SUCCESS", events_found=saved_count, error_message=None))
+        db.commit()
+        return {"status": "success", "message": f"Scraped and saved {saved_count} train events."}
+    except Exception as e:
+        db.rollback()
+        db.add(ScraperStatus(scraper_name=scraper_name, status="ERROR", events_found=0, error_message=str(e)))
+        db.commit()
+        return {"status": "error", "message": str(e)}
+    finally:
+        db.close()
+
+
+@app.post("/api/scrape/afterparties", dependencies=[Depends(require_auth)])
+async def scrape_afterparties():
+    from scrapers.afterparties import AfterpartiesScraper
+
+    db = SessionLocal()
+    scraper_name = "AfterpartiesScraper"
+    try:
+        scraper = AfterpartiesScraper()
+        events = scraper.scrape()
+        db.query(Event).filter(Event.source == "Afterparty").delete()
+
+        saved_count = 0
+        for ev in events:
+            time_dt = datetime.strptime(ev["time"], "%Y-%m-%d %H:%M")
+            end_time_dt = datetime.strptime(ev["end_time"], "%Y-%m-%d %H:%M") if ev.get("end_time") else None
+            db.add(Event(
+                title=ev["title"],
+                time=time_dt,
+                end_time=end_time_dt,
+                lat=ev["lat"],
+                lng=ev["lng"],
+                address=ev["address"],
+                source=ev["source"],
+                attendees_count=ev.get("attendees_count", 0),
+                event_url=ev.get("event_url", ""),
+            ))
+            saved_count += 1
+
+        db.add(ScraperStatus(scraper_name=scraper_name, status="SUCCESS", events_found=saved_count, error_message=None))
         db.commit()
         return {"status": "success", "message": f"Scraped and saved {saved_count} afterparty events."}
     except Exception as e:
         db.rollback()
-        status_entry = ScraperStatus(
-            scraper_name=scraper_name,
-            status="ERROR",
-            events_found=0,
-            error_message=str(e)
-        )
-        db.add(status_entry)
+        db.add(ScraperStatus(scraper_name=scraper_name, status="ERROR", events_found=0, error_message=str(e)))
         db.commit()
         return {"status": "error", "message": str(e)}
     finally:

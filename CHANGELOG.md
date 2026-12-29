@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-29
+### Removed
+- **All Google Maps Platform APIs**: Completely removed Google Maps JavaScript API, Google Geocoding API (which previously ran every 15 minutes in health checks and on every scrape), Google Roads API (`snapToRoads`), Google Traffic layer, and `GOOGLE_MAPS_API_KEY`/`GEOCODING_API_KEY` environment variables to eliminate all cloud billing.
+
+### Added
+- **100% Free OpenStreetMap / Leaflet Map**: Replaced Google Maps frontend with Leaflet 1.9.4 + MarkerCluster using free CartoDB Dark/Light tiles and Esri Satellite tiles, keeping all features (hotels, ferries, trains, radius circles, clustering, locate me, live broadcasting, GPS history polyline).
+- **Free Local + OSM Nominatim Geocoder**: Built-in Lower Mainland city/venue coordinate table with rate-limited OpenStreetMap Nominatim fallback.
+- **Isolated Rootless Podman Deployment (Raspberry Pi 5)**: Added hardened `backend/Containerfile`, `deploy/podman/podman-compose.yml` (`pod_yvrr`, `yvrr_internal` internal-only DB network, `yvrr_edge`, non-root `appuser`, `read_only`, `cap_drop: ALL`), and `deploy/podman/deploy-to-pi.sh`.
+- **Caddy Let's Encrypt Reverse Proxy**: Configured `yvrr.kravchuk.net.ua` vhost in Raspberry Pi Caddy with automatic HTTPS, HSTS, strict CSP, and scanner blocking.
+- **Prometheus, Loki & Grafana Monitoring**: Added `/api/health`, `/internal/metrics`, structured JSONL security logs (`/var/log/yvrr/security.jsonl`), Prometheus & Blackbox scrape targets, Promtail log collection, and provisioned Grafana dashboard `deploy/monitoring/yvrr-radar-overview.json`.
+
+### Security
+- Added authentication (`require_auth`) to all `/api/scrape/*` endpoints.
+- Upgraded login rate limiter to use authoritative `X-Real-IP` with 1-hour IP ban TTL and constant-time credential comparison (`hmac.compare_digest`).
+- Disabled FastAPI `/docs`, `/redoc`, and `/openapi.json` in production by default.
+- Added HTML escaping (`escapeHtml` / `safeHttpUrl`) to all dynamic popup and departure board content.
+
 ## [Unreleased]
 ### Added
 - **Snap to Roads**: Integrated Google Maps Roads API to snap GPS tracking routes perfectly to the street grid for high accuracy. Added a UI toggle and backend chunking/filtering to optimize API costs.
