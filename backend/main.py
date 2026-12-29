@@ -1,13 +1,16 @@
-from fastapi import FastAPI, Request, Form, Depends, HTTPException, status
+from fastapi import FastAPI, Request, Form, Depends, HTTPException, Query, status
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, PlainTextResponse
 from fastapi.templating import Jinja2Templates
 import httpx
 import os
 import hmac
+import html
 import math
+import secrets
 import time as time_mod
 import threading
 from datetime import datetime, date, time, timedelta
+from typing import Literal
 from sqlalchemy import text, func
 from database import SessionLocal, engine
 from models import Event, ScrapeLog, ApiStatus, ScraperStatus, LocationHistory, Base
@@ -15,21 +18,25 @@ from starlette.middleware.sessions import SessionMiddleware
 from apscheduler.schedulers.background import BackgroundScheduler
 from run_scrapers import scrape_all
 from contextlib import asynccontextmanager
-from pydantic import BaseModel
-from typing import Optional
+from pydantic import BaseModel, Field
 from metrics import (
-    record_http_request,
     record_login_attempt,
     record_security_event,
     log_security_jsonl,
     render_prometheus_metrics,
 )
+from security import (
+    SecurityHeadersMiddleware,
+    anti_fuzz_guard,
+    client_ip,
+    rate_limiter,
+)
 
 
 class MobileLocation(BaseModel):
-    lat: float
-    lng: float
-    device_type: Optional[str] = "mobile"
+    lat: float = Field(..., ge=-90.0, le=90.0)
+    lng: float = Field(..., ge=-180.0, le=180.0)
+    device_type: Literal["mobile", "desktop"] = "mobile"
 
 
 latest_mobile_location = {
@@ -43,7 +50,6 @@ latest_mobile_location = {
 def check_api_health():
     db = SessionLocal()
     try:
-        # Remove obsolete paid Google Geocoding health record if present
         db.query(ApiStatus).filter(ApiStatus.api_name == "Google Geocoding").delete()
 
         checks = {
@@ -116,7 +122,6 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(check_api_health, "interval", minutes=60)
     scheduler.start()
 
-    # Run initial scrape & health check in background so HTTP server starts immediately
     threading.Thread(target=_initial_background_sync, daemon=True).start()
 
     yield
@@ -126,27 +131,37 @@ async def lifespan(app: FastAPI):
 Base.metadata.create_all(bind=engine)
 
 ENABLE_API_DOCS = os.getenv("ENABLE_API_DOCS", "false").lower() == "true"
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true").lower() == "true"
 
 app = FastAPI(
     title="YVR Radar",
-    version="2.0.0",
+    version="2.1.0",
     lifespan=lifespan,
     docs_url="/docs" if ENABLE_API_DOCS else None,
     redoc_url="/redoc" if ENABLE_API_DOCS else None,
     openapi_url="/openapi.json" if ENABLE_API_DOCS else None,
 )
 
-SESSION_SECRET = os.getenv("SESSION_SECRET", "change-me-in-production-env")
+SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip()
+if len(SESSION_SECRET) < 32:
+    print("WARNING: SESSION_SECRET missing or too short; generating ephemeral runtime secret.")
+    SESSION_SECRET = secrets.token_hex(32)
+
+# Middleware execution order (outermost added last):
+# SecurityHeadersMiddleware -> SessionMiddleware -> FastAPI routes
 app.add_middleware(
     SessionMiddleware,
     secret_key=SESSION_SECRET,
+    session_cookie="yvrr_session",
+    max_age=7 * 24 * 3600,
     same_site="lax",
-    https_only=False,  # Dynamically upgraded to Secure when X-Forwarded-Proto == https
+    https_only=COOKIE_SECURE,
 )
+app.add_middleware(SecurityHeadersMiddleware)
 
 templates = Jinja2Templates(directory="templates")
 
-# IP-based brute-force protection: 12 failed attempts -> 1 hour ban
+# Subnet-based brute-force protection: 12 failed attempts -> 1 hour ban
 _AUTH_LOCK = threading.Lock()
 failed_attempts: dict[str, int] = {}
 banned_until: dict[str, float] = {}
@@ -154,20 +169,29 @@ MAX_FAILED_ATTEMPTS = 12
 BAN_DURATION_SECONDS = 3600
 
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 CAPTCHA_SECRET = os.getenv("CAPTCHA_SECRET", "")
 CAPTCHA_SITE_KEY = os.getenv("CAPTCHA_SITE_KEY", "")
 
 
-def _get_client_ip(request: Request) -> str:
-    # Caddy overwrites X-Real-IP with authoritative TCP remote peer IP
-    real_ip = request.headers.get("X-Real-IP")
-    if real_ip:
-        return real_ip.strip()
-    return request.client.host if request.client else "unknown"
+def _get_or_create_csrf_token(request: Request) -> str:
+    token = request.session.get("csrf_token")
+    if not token or not isinstance(token, str):
+        token = secrets.token_urlsafe(32)
+        request.session["csrf_token"] = token
+    return token
 
 
-def _active_ban_count() -> int:
+def _verify_csrf_token(request: Request, submitted: str | None) -> None:
+    expected = request.session.get("csrf_token")
+    if not expected or not submitted or not hmac.compare_digest(str(expected), str(submitted)):
+        ip = client_ip(request)
+        record_security_event("csrf_blocked")
+        log_security_jsonl("csrf_token_invalid", level="warning", subnet=ip, path=request.url.path)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid or missing CSRF token")
+
+
+def _active_login_ban_count() -> int:
     now = time_mod.monotonic()
     with _AUTH_LOCK:
         expired = [ip for ip, ts in banned_until.items() if ts <= now]
@@ -177,24 +201,14 @@ def _active_ban_count() -> int:
         return len(banned_until)
 
 
-@app.middleware("http")
-async def metrics_and_security_middleware(request: Request, call_next):
-    start = time_mod.perf_counter()
-    response = await call_next(request)
-    duration = time_mod.perf_counter() - start
-    record_http_request(request.method, request.url.path, response.status_code, duration)
+def require_auth(request: Request):
+    if not request.session.get("authenticated"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
 
-    # Upgrade session cookie with Secure flag when served behind HTTPS reverse proxy
-    if request.headers.get("x-forwarded-proto") == "https":
-        set_cookies = response.headers.getlist("set-cookie")
-        if set_cookies:
-            del response.headers["set-cookie"]
-            for cookie in set_cookies:
-                if "secure" not in cookie.lower():
-                    cookie = f"{cookie}; Secure"
-                response.headers.append("set-cookie", cookie)
 
-    return response
+def require_csrf(request: Request):
+    submitted = request.headers.get("x-csrf-token")
+    _verify_csrf_token(request, submitted)
 
 
 @app.get("/api/health", include_in_schema=False)
@@ -202,10 +216,19 @@ async def health_check():
     db = SessionLocal()
     try:
         db.execute(text("SELECT 1"))
-        return JSONResponse(content={"status": "ok", "service": "yvr-radar", "db": "ok"})
-    except Exception as e:
         return JSONResponse(
-            content={"status": "degraded", "service": "yvr-radar", "db": str(e)},
+            content={
+                "status": "ok",
+                "service": "yvr-radar",
+                "version": "2.1.0",
+                "security": "owasp-hardened+csrf+antifuzz",
+                "db": "ok",
+            }
+        )
+    except Exception as e:
+        print(f"Health check DB error: {e}")
+        return JSONResponse(
+            content={"status": "degraded", "service": "yvr-radar", "db": "unavailable"},
             status_code=503,
         )
     finally:
@@ -251,8 +274,9 @@ async def internal_metrics():
     finally:
         db.close()
 
+    total_banned = anti_fuzz_guard.active_ban_count() + _active_login_ban_count()
     content = render_prometheus_metrics(
-        active_banned_ips=_active_ban_count(),
+        active_banned_ips=total_banned,
         db_up=db_up,
         events_by_source=events_by_source,
         events_today=events_today,
@@ -267,16 +291,29 @@ async def read_root(request: Request):
     if not request.session.get("authenticated"):
         return RedirectResponse(url="/login", status_code=status.HTTP_302_FOUND)
 
-    return templates.TemplateResponse(request=request, name="index.html", context={})
+    csrf_token = _get_or_create_csrf_token(request)
+    return templates.TemplateResponse(request=request, name="index.html", context={"csrf_token": csrf_token})
 
 
 @app.get("/login", response_class=HTMLResponse)
-async def login_page(request: Request):
+async def login_page(request: Request, error: str | None = None):
+    if request.session.get("authenticated"):
+        return RedirectResponse(url="/", status_code=status.HTTP_302_FOUND)
+
+    csrf_token = _get_or_create_csrf_token(request)
     turnstile_script = ""
     turnstile_widget = ""
     if CAPTCHA_SITE_KEY and CAPTCHA_SECRET and CAPTCHA_SECRET != "your_turnstile_secret_key":
         turnstile_script = '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>'
-        turnstile_widget = f'<div class="cf-turnstile mb-6" data-sitekey="{CAPTCHA_SITE_KEY}"></div>'
+        turnstile_widget = f'<div class="cf-turnstile mb-6" data-sitekey="{html.escape(CAPTCHA_SITE_KEY, quote=True)}"></div>'
+
+    error_banner = ""
+    if error:
+        error_banner = (
+            '<div class="mb-4 p-3 rounded-lg bg-red-900/50 border border-red-700 text-red-200 text-sm text-center">'
+            f"{html.escape(error)}"
+            "</div>"
+        )
 
     return f"""
     <!DOCTYPE html>
@@ -292,13 +329,15 @@ async def login_page(request: Request):
         <form method="post" action="/login" class="bg-gray-800 p-8 rounded-xl shadow-2xl border border-gray-700 w-full max-w-sm">
             <h2 class="text-2xl font-bold mb-2 text-center text-emerald-400">YVR Radar Login</h2>
             <p class="text-xs text-center text-gray-400 mb-6">Self-Hosted OpenStreetMap Edition</p>
+            {error_banner}
+            <input type="hidden" name="csrf_token" value="{html.escape(csrf_token, quote=True)}">
             <div class="mb-4">
                 <label class="block text-gray-400 text-sm mb-2">Username</label>
-                <input type="text" name="username" autocomplete="username" required class="w-full p-2.5 rounded-lg bg-gray-700 border border-gray-600 focus:border-emerald-500 outline-none text-white">
+                <input type="text" name="username" autocomplete="username" maxlength="64" required class="w-full p-2.5 rounded-lg bg-gray-700 border border-gray-600 focus:border-emerald-500 outline-none text-white">
             </div>
             <div class="mb-6">
                 <label class="block text-gray-400 text-sm mb-2">Password</label>
-                <input type="password" name="password" autocomplete="current-password" required class="w-full p-2.5 rounded-lg bg-gray-700 border border-gray-600 focus:border-emerald-500 outline-none text-white">
+                <input type="password" name="password" autocomplete="current-password" maxlength="128" required class="w-full p-2.5 rounded-lg bg-gray-700 border border-gray-600 focus:border-emerald-500 outline-none text-white">
             </div>
             {turnstile_widget}
             <button type="submit" class="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2.5 px-4 rounded-lg transition-colors">Sign In</button>
@@ -311,25 +350,37 @@ async def login_page(request: Request):
 @app.post("/login")
 async def do_login(
     request: Request,
-    username: str = Form(...),
-    password: str = Form(...),
+    username: str = Form(..., max_length=64),
+    password: str = Form(..., max_length=128),
+    csrf_token: str = Form(None),
     cf_turnstile_response: str = Form(None, alias="cf-turnstile-response"),
 ):
-    client_ip = _get_client_ip(request)
+    subnet = client_ip(request)
     now = time_mod.monotonic()
 
+    # Enforce per-subnet login sliding window rate limit (15 requests / 10 min)
+    try:
+        rate_limiter.check(f"login:{subnet}", max_requests=15, window_seconds=600)
+    except HTTPException:
+        record_login_attempt("rate_limited")
+        record_security_event("rate_limited")
+        log_security_jsonl("login_rate_limited", level="warning", subnet=subnet, username=username[:32])
+        raise
+
+    # Verify CSRF token bound to login session
+    _verify_csrf_token(request, csrf_token)
+
     with _AUTH_LOCK:
-        ban_exp = banned_until.get(client_ip)
+        ban_exp = banned_until.get(subnet)
         if ban_exp and ban_exp > now:
             record_login_attempt("locked")
             record_security_event("banned_blocked")
-            log_security_jsonl("login_blocked", level="warning", ip=client_ip, username=username)
+            log_security_jsonl("login_blocked", level="warning", subnet=subnet, username=username[:32])
             raise HTTPException(status_code=403, detail="Too many failed attempts. Your IP is temporarily blocked.")
         elif ban_exp and ban_exp <= now:
-            banned_until.pop(client_ip, None)
-            failed_attempts.pop(client_ip, None)
+            banned_until.pop(subnet, None)
+            failed_attempts.pop(subnet, None)
 
-    # Validate Cloudflare Turnstile if real credentials are configured
     if CAPTCHA_SECRET and CAPTCHA_SECRET != "your_turnstile_secret_key" and CAPTCHA_SITE_KEY:
         if not cf_turnstile_response:
             record_login_attempt("invalid_credentials")
@@ -341,53 +392,57 @@ async def do_login(
                     data={
                         "secret": CAPTCHA_SECRET,
                         "response": cf_turnstile_response,
-                        "remoteip": client_ip,
+                        "remoteip": subnet,
                     },
                 )
                 verify_data = verify_resp.json()
                 if not verify_data.get("success"):
                     record_login_attempt("invalid_credentials")
-                    log_security_jsonl("captcha_failed", level="warning", ip=client_ip)
+                    log_security_jsonl("captcha_failed", level="warning", subnet=subnet)
                     raise HTTPException(status_code=403, detail="CAPTCHA verification failed.")
         except HTTPException:
             raise
         except Exception as e:
             print(f"Turnstile verify error: {e}")
+            raise HTTPException(status_code=503, detail="CAPTCHA verification service unavailable.")
+
+    if not ADMIN_PASSWORD:
+        raise HTTPException(status_code=503, detail="Server authentication not configured.")
 
     user_ok = hmac.compare_digest(username.encode("utf-8"), ADMIN_USERNAME.encode("utf-8"))
     pass_ok = hmac.compare_digest(password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8"))
 
     if user_ok and pass_ok:
         with _AUTH_LOCK:
-            failed_attempts.pop(client_ip, None)
-            banned_until.pop(client_ip, None)
+            failed_attempts.pop(subnet, None)
+            banned_until.pop(subnet, None)
+        # Rotate session state & CSRF token on privilege escalation (prevents session fixation)
+        request.session.clear()
         request.session["authenticated"] = True
+        request.session["csrf_token"] = secrets.token_urlsafe(32)
         record_login_attempt("success")
-        log_security_jsonl("login_success", level="info", ip=client_ip, username=username)
+        log_security_jsonl("login_success", level="info", subnet=subnet, username=username[:32])
         return RedirectResponse(url="/", status_code=status.HTTP_302_FOUND)
 
     with _AUTH_LOCK:
-        attempts = failed_attempts.get(client_ip, 0) + 1
-        failed_attempts[client_ip] = attempts
+        attempts = failed_attempts.get(subnet, 0) + 1
+        failed_attempts[subnet] = attempts
         if attempts >= MAX_FAILED_ATTEMPTS:
-            banned_until[client_ip] = now + BAN_DURATION_SECONDS
+            banned_until[subnet] = now + BAN_DURATION_SECONDS
             record_security_event("ip_banned")
-            log_security_jsonl("ip_banned", level="error", ip=client_ip, username=username, attempts=attempts)
+            log_security_jsonl("ip_banned", level="error", subnet=subnet, username=username[:32], attempts=attempts)
 
     record_login_attempt("invalid_credentials")
-    log_security_jsonl("login_failed", level="warning", ip=client_ip, username=username, attempts=attempts)
+    log_security_jsonl("login_failed", level="warning", subnet=subnet, username=username[:32], attempts=attempts)
     raise HTTPException(status_code=401, detail="Invalid credentials")
 
 
-@app.post("/logout")
-async def logout(request: Request):
+@app.post("/logout", dependencies=[Depends(require_auth)])
+async def logout(request: Request, csrf_token: str = Form(None)):
+    _verify_csrf_token(request, csrf_token or request.headers.get("x-csrf-token"))
+    log_security_jsonl("logout", level="info", subnet=client_ip(request))
     request.session.clear()
     return RedirectResponse(url="/login", status_code=status.HTTP_302_FOUND)
-
-
-def require_auth(request: Request):
-    if not request.session.get("authenticated"):
-        raise HTTPException(status_code=401, detail="Not authenticated")
 
 
 @app.get("/api/events", dependencies=[Depends(require_auth)])
@@ -417,7 +472,7 @@ async def get_events():
         db.close()
 
 
-@app.post("/api/location", dependencies=[Depends(require_auth)])
+@app.post("/api/location", dependencies=[Depends(require_auth), Depends(require_csrf)])
 async def update_location(loc: MobileLocation):
     latest_mobile_location["lat"] = loc.lat
     latest_mobile_location["lng"] = loc.lng
@@ -444,10 +499,10 @@ async def get_location():
 
 
 @app.get("/api/location/history", dependencies=[Depends(require_auth)])
-async def get_location_history(range_type: str = "day"):
-    """
-    Returns distance-filtered GPS location history (100% local, zero Google Roads API calls).
-    """
+async def get_location_history(
+    range_type: Literal["day", "week", "month", "year"] = Query("day"),
+):
+    """Returns distance-filtered GPS location history (100% local, zero paid APIs)."""
     db = SessionLocal()
     try:
         now = datetime.now()
@@ -597,13 +652,19 @@ async def get_status():
             "scraper_statuses": list(latest_statuses.values()),
         })
     except Exception as e:
-        return JSONResponse(content={"error": str(e)}, status_code=500)
+        print(f"Error in /api/status: {e}")
+        return JSONResponse(content={"error": "Internal status query failed"}, status_code=500)
     finally:
         db.close()
 
 
-@app.post("/api/scrape/ferries", dependencies=[Depends(require_auth)])
-async def scrape_ferries():
+def _check_scrape_rate_limit(request: Request) -> None:
+    rate_limiter.check(f"scrape:{client_ip(request)}", max_requests=6, window_seconds=60)
+
+
+@app.post("/api/scrape/ferries", dependencies=[Depends(require_auth), Depends(require_csrf)])
+async def scrape_ferries(request: Request):
+    _check_scrape_rate_limit(request)
     from scrapers.bcferries import BCFerriesScraper
 
     db = SessionLocal()
@@ -634,16 +695,18 @@ async def scrape_ferries():
         db.commit()
         return {"status": "success", "message": f"Scraped and saved {saved_count} ferry events."}
     except Exception as e:
+        print(f"BCFerries scrape failed: {e}")
         db.rollback()
-        db.add(ScraperStatus(scraper_name=scraper_name, status="ERROR", events_found=0, error_message=str(e)))
+        db.add(ScraperStatus(scraper_name=scraper_name, status="ERROR", events_found=0, error_message=str(e)[:500]))
         db.commit()
-        return {"status": "error", "message": str(e)}
+        return JSONResponse(content={"status": "error", "message": "Ferry sync failed. Check system health logs."}, status_code=500)
     finally:
         db.close()
 
 
-@app.post("/api/scrape/trains", dependencies=[Depends(require_auth)])
-async def scrape_trains():
+@app.post("/api/scrape/trains", dependencies=[Depends(require_auth), Depends(require_csrf)])
+async def scrape_trains(request: Request):
+    _check_scrape_rate_limit(request)
     from scrapers.trains import TrainsScraper
 
     db = SessionLocal()
@@ -675,16 +738,18 @@ async def scrape_trains():
         db.commit()
         return {"status": "success", "message": f"Scraped and saved {saved_count} train events."}
     except Exception as e:
+        print(f"Trains scrape failed: {e}")
         db.rollback()
-        db.add(ScraperStatus(scraper_name=scraper_name, status="ERROR", events_found=0, error_message=str(e)))
+        db.add(ScraperStatus(scraper_name=scraper_name, status="ERROR", events_found=0, error_message=str(e)[:500]))
         db.commit()
-        return {"status": "error", "message": str(e)}
+        return JSONResponse(content={"status": "error", "message": "Train sync failed. Check system health logs."}, status_code=500)
     finally:
         db.close()
 
 
-@app.post("/api/scrape/afterparties", dependencies=[Depends(require_auth)])
-async def scrape_afterparties():
+@app.post("/api/scrape/afterparties", dependencies=[Depends(require_auth), Depends(require_csrf)])
+async def scrape_afterparties(request: Request):
+    _check_scrape_rate_limit(request)
     from scrapers.afterparties import AfterpartiesScraper
 
     db = SessionLocal()
@@ -715,9 +780,10 @@ async def scrape_afterparties():
         db.commit()
         return {"status": "success", "message": f"Scraped and saved {saved_count} afterparty events."}
     except Exception as e:
+        print(f"Afterparties scrape failed: {e}")
         db.rollback()
-        db.add(ScraperStatus(scraper_name=scraper_name, status="ERROR", events_found=0, error_message=str(e)))
+        db.add(ScraperStatus(scraper_name=scraper_name, status="ERROR", events_found=0, error_message=str(e)[:500]))
         db.commit()
-        return {"status": "error", "message": str(e)}
+        return JSONResponse(content={"status": "error", "message": "Afterparty sync failed. Check system health logs."}, status_code=500)
     finally:
         db.close()

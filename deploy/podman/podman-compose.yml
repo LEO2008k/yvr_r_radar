@@ -1,8 +1,8 @@
 # Isolated rootless Podman stack for YVR Rideshare Radar on Raspberry Pi 5.
 # Zero Google Maps / Geocoding / Roads APIs — 100% free OpenStreetMap/Leaflet.
 # Database runs on internal-only bridge (yvrr_internal) with NO host port exposed.
-# Edge proxy (Caddy Let's Encrypt) and Prometheus/Blackbox connect via dedicated yvrr_edge network.
-# Service names are explicitly prefixed (yvrr-postgres, yvrr-backend) to prevent any DNS alias collision with other stacks.
+# Backend exposes ZERO host ports — all external traffic goes strictly through Caddy HTTPS (Let's Encrypt)
+# and Prometheus/Blackbox scrape strictly inside the dedicated yvrr_edge network.
 
 name: yvrr
 
@@ -16,6 +16,14 @@ services:
     mem_limit: 256m
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
     tmpfs:
       - /run/postgresql:rw,noexec,nosuid,size=32m
       - /tmp:rw,noexec,nosuid,size=64m
@@ -60,13 +68,12 @@ services:
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set strong ADMIN_PASSWORD in .env}
       SESSION_SECRET: ${SESSION_SECRET:?Set 64-char random SESSION_SECRET in .env}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
       ENABLE_API_DOCS: ${ENABLE_API_DOCS:-false}
+      API_RATE_LIMIT_PER_MIN: ${API_RATE_LIMIT_PER_MIN:-180}
       CAPTCHA_SECRET: ${CAPTCHA_SECRET:-}
       CAPTCHA_SITE_KEY: ${CAPTCHA_SITE_KEY:-}
       YVRR_LOG_DIR: /var/log/yvrr
-    ports:
-      # Strictly LAN management IP for pre-DNS testing — NEVER exposed on public end0.2!
-      - "${LAN_BIND_IP:-192.168.4.10}:${LAN_PORT:-8088}:8000"
     volumes:
       - ../logs/backend:/var/log/yvrr:rw,z
     healthcheck:

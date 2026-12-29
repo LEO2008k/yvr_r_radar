@@ -13,4 +13,4 @@ rsync -avz --exclude '.env' "${REPO_ROOT}/deploy/podman/" "${PI_HOST}:${REMOTE_R
 
 echo "Building and starting isolated rootless Podman stack (project: yvrr) on Raspberry Pi..."
 ssh "${PI_HOST}" "cd ${REMOTE_ROOT}/deploy/podman && podman-compose -p yvrr up -d --build && podman ps --filter name=yvrr --format 'table {{.Names}}\t{{.PodName}}\t{{.Status}}\t{{.Ports}}'"
-echo "Done! LAN test URL: http://192.168.4.10:8088 | Public URL (after DNS): https://yvrr.kravchuk.net.ua"
+echo "Done! Live HTTPS site: https://yvrr.kravchuk.net.ua (zero host ports exposed on backend/db)"

@@ -18,7 +18,7 @@ This skill provides the architectural context and execution rules for the "YVR R
 - **Map & Geocoding**: 100% free Leaflet + MarkerCluster + CartoDB Dark/Light + Esri Satellite tiles, and local Lower Mainland lookup + rate-limited OSM Nominatim geocoder.
 - **Container Isolation**:
   - `yvrr-postgres` (`postgres:16-alpine`): ONLY attached to `yvrr_internal` (`internal: true`), NO host port exposed, `read_only: true`, `no-new-privileges`.
-  - `yvrr-backend` (FastAPI Python 3.12 non-root `uid 10001`): attached to `yvrr_internal` + `yvrr_edge`, `read_only: true`, `cap_drop: ALL`, `no-new-privileges`. LAN-only port `192.168.4.10:8088:8000` (never exposed on public VLAN).
+  - `yvrr-backend` (FastAPI Python 3.12 non-root `uid 10001`): attached to `yvrr_internal` + `yvrr_edge`, `read_only: true`, `cap_drop: ALL`, `no-new-privileges`, ZERO host ports exposed (all traffic goes strictly through Caddy HTTPS).
 - **Reverse Proxy & Let's Encrypt**: Shared edge `ugcc-caddy` on the Pi joins `yvrr_edge` to serve `https://yvrr.kravchuk.net.ua` with automatic Let's Encrypt certificates and strict security headers.
 - **Monitoring (Grafana)**:
   - `GET /api/health` probed by `ugcc-blackbox`.

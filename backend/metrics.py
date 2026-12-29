@@ -70,13 +70,21 @@ _login_attempts: dict[str, int] = {
     "success": 0,
     "invalid_credentials": 0,
     "locked": 0,
+    "rate_limited": 0,
 }
 
 _security_events: dict[str, int] = {
     "ip_banned": 0,
     "banned_blocked": 0,
+    "rate_limited": 0,
+    "fuzz_error_hit": 0,
+    "csrf_blocked": 0,
     "unauthorized_401": 0,
     "forbidden_403": 0,
+    "bad_content_type": 0,
+    "nul_byte_blocked": 0,
+    "uri_too_long": 0,
+    "payload_too_large": 0,
 }
 
 

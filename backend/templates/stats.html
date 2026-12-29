@@ -68,15 +68,22 @@
                 
                 tbody.innerHTML = '';
                 data.logs.forEach(log => {
-                    const date = new Date(log.timestamp).toLocaleString();
+                    const dateStr = new Date(log.timestamp).toLocaleString();
                     const tr = document.createElement('tr');
                     tr.className = "hover:bg-gray-800 transition-colors";
-                    tr.innerHTML = `
-                        <td class="py-4 px-6 whitespace-nowrap">${date}</td>
-                        <td class="py-4 px-6 text-center font-semibold">${log.total_found}</td>
-                        <td class="py-4 px-6 text-center font-semibold text-red-400">${log.online_filtered}</td>
-                        <td class="py-4 px-6 text-center font-semibold text-emerald-400">${log.saved_to_db}</td>
-                    `;
+
+                    const cells = [
+                        { text: dateStr, cls: "py-4 px-6 whitespace-nowrap" },
+                        { text: String(log.total_found ?? 0), cls: "py-4 px-6 text-center font-semibold" },
+                        { text: String(log.online_filtered ?? 0), cls: "py-4 px-6 text-center font-semibold text-red-400" },
+                        { text: String(log.saved_to_db ?? 0), cls: "py-4 px-6 text-center font-semibold text-emerald-400" }
+                    ];
+                    cells.forEach(c => {
+                        const td = document.createElement('td');
+                        td.className = c.cls;
+                        td.textContent = c.text;
+                        tr.appendChild(td);
+                    });
                     tbody.appendChild(tr);
                 });
                 

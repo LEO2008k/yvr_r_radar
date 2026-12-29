@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-29
+### Security (OWASP Audit & Hardening)
+- **Dedicated OWASP ASGI Middleware (`backend/security.py`)**: Added IPv4/IPv6 `/64` subnet normalization, memory-bounded sliding-window rate limiting (`180 req/min` global, `15/10m` login, `6/min` manual scrapers), anti-fuzzing auto-ban with exponential backoff, 2048-byte URI cap, 64 KB write payload cap, strict `Content-Type` allowlist, NUL-byte blocking, and `Origin` same-host enforcement.
+- **Full CSRF Protection & Session Hardening**: Added per-session cryptographic CSRF tokens on login, logout, and all `POST /api/*` endpoints (`X-CSRF-Token`), session rotation on login, `COOKIE_SECURE=true`, 7-day `max_age`, `Cache-Control: no-store`, and a Sign Out button in the UI.
+- **Strict Input Validation & Zero Error Leakage**: Bounded `MobileLocation` coordinates (`lat`/`lng`) and `device_type`/`range_type` literals; scrubbed raw internal exception strings from HTTP 500/503 responses.
+- **Frontend Supply-Chain Integrity & XSS Fixes**: Added verified SHA-384 SRI `integrity` hashes on all Leaflet & MarkerCluster CDN assets; replaced `innerHTML` with `textContent` in `stats.html`.
+- **Zero-Exposure Container & Caddy Hardening**: Removed LAN port `8088` so `yvrr-backend` and `yvrr-postgres` expose zero host ports; dropped all capabilities on `yvrr-postgres` except minimal required set; upgraded Caddy HSTS to `preload`, added `Cross-Origin-Resource-Policy: same-origin`, reduced `request_body` cap to `256KB`, and expanded scanner path blocking.
+
 ## [2.0.0] - 2026-12-29
 ### Removed
 - **All Google Maps Platform APIs**: Completely removed Google Maps JavaScript API, Google Geocoding API (which previously ran every 15 minutes in health checks and on every scrape), Google Roads API (`snapToRoads`), Google Traffic layer, and `GOOGLE_MAPS_API_KEY`/`GEOCODING_API_KEY` environment variables to eliminate all cloud billing.
