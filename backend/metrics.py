@@ -136,6 +136,8 @@ def render_prometheus_metrics(
     events_today: int,
     location_points: int,
     scraper_health: List[Tuple[str, int, int]],
+    distance_today_km: float = 0.0,
+    distance_7d_km: float = 0.0,
 ) -> str:
     lines: list[str] = []
     with _LOCK:
@@ -196,6 +198,14 @@ def render_prometheus_metrics(
     lines.append("# HELP yvrr_location_history_points_total Stored GPS history points.")
     lines.append("# TYPE yvrr_location_history_points_total gauge")
     lines.append(f"yvrr_location_history_points_total {location_points}")
+
+    lines.append("# HELP yvrr_distance_today_km Distance driven today (America/Vancouver) in kilometers.")
+    lines.append("# TYPE yvrr_distance_today_km gauge")
+    lines.append(f"yvrr_distance_today_km {distance_today_km:.1f}")
+
+    lines.append("# HELP yvrr_distance_7d_km Distance driven in the last 7 days in kilometers.")
+    lines.append("# TYPE yvrr_distance_7d_km gauge")
+    lines.append(f"yvrr_distance_7d_km {distance_7d_km:.1f}")
 
     lines.append("# HELP yvrr_scraper_healthy Latest scraper run health (1=SUCCESS, 0=ERROR).")
     lines.append("# TYPE yvrr_scraper_healthy gauge")

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-29
+### Added
+- **Mileage Tracking (Today & 7 Days)**: Added `/api/location/summary` and upgraded `/api/location/history` to compute driven kilometers formatted with comma and hundreds of meters (e.g. `124,7 км`), anchored to `America/Vancouver` midnight with 35 m parked-jitter and 200 km/h GPS-glitch filtering.
+- **Live Mileage HUD & History Cards**: Added a compact top-right HUD pill (`День` / `7д`) and History tab mileage cards in `index.html`.
+- **Tablet Screen Wake Lock**: Added automatic `navigator.wakeLock` acquisition and 4-second GPS broadcast throttle while broadcasting location so mounted tablets stay awake.
+- **Prometheus Mileage Gauges**: Exported `yvrr_distance_today_km` and `yvrr_distance_7d_km` on `/internal/metrics`.
+
 ## [2.1.0] - 2026-12-29
 ### Security (OWASP Audit & Hardening)
 - **Dedicated OWASP ASGI Middleware (`backend/security.py`)**: Added IPv4/IPv6 `/64` subnet normalization, memory-bounded sliding-window rate limiting (`180 req/min` global, `15/10m` login, `6/min` manual scrapers), anti-fuzzing auto-ban with exponential backoff, 2048-byte URI cap, 64 KB write payload cap, strict `Content-Type` allowlist, NUL-byte blocking, and `Origin` same-host enforcement.

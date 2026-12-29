@@ -9,8 +9,9 @@ import math
 import secrets
 import time as time_mod
 import threading
-from datetime import datetime, date, time, timedelta
+from datetime import datetime, date, time, timedelta, timezone
 from typing import Literal
+from zoneinfo import ZoneInfo
 from sqlalchemy import text, func
 from database import SessionLocal, engine
 from models import Event, ScrapeLog, ApiStatus, ScraperStatus, LocationHistory, Base
@@ -201,6 +202,69 @@ def _active_login_ban_count() -> int:
         return len(banned_until)
 
 
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371000.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+    return r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def _vancouver_today_start_utc() -> datetime:
+    """Returns start of today (00:00 America/Vancouver) as naive UTC datetime for DB filtering."""
+    vtz = ZoneInfo("America/Vancouver")
+    now_local = datetime.now(vtz)
+    start_local = datetime.combine(now_local.date(), time.min, tzinfo=vtz)
+    return start_local.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _format_km_comma(km: float) -> str:
+    return f"{km:.1f}".replace(".", ",")
+
+
+def _filter_track_and_distance(rows: list[LocationHistory]) -> tuple[list[dict], float]:
+    """
+    Filters parked GPS noise (<35m) and unrealistic teleportation jumps (>200 km/h),
+    returning (filtered_points, total_distance_km_rounded_to_0_1).
+    """
+    filtered: list[dict] = []
+    total_meters = 0.0
+    last_row: LocationHistory | None = None
+
+    for row in rows:
+        if last_row is None:
+            filtered.append({
+                "lat": row.lat,
+                "lng": row.lng,
+                "timestamp": row.timestamp.replace(tzinfo=timezone.utc).isoformat(),
+            })
+            last_row = row
+            continue
+
+        dist = _haversine_m(last_row.lat, last_row.lng, row.lat, row.lng)
+        if dist < 35.0:
+            continue
+
+        dt_sec = max(0.0, (row.timestamp - last_row.timestamp).total_seconds())
+        # Ignore GPS/cell-tower teleportation glitches (e.g. > 200 km/h over > 500m)
+        if dt_sec > 0 and dist > 500.0 and (dist / dt_sec) > 55.6:
+            continue
+        if dt_sec < 60.0 and dist > 10000.0:
+            continue
+
+        total_meters += dist
+        filtered.append({
+            "lat": row.lat,
+            "lng": row.lng,
+            "timestamp": row.timestamp.replace(tzinfo=timezone.utc).isoformat(),
+        })
+        last_row = row
+
+    distance_km = round(total_meters / 1000.0, 1)
+    return filtered, distance_km
+
+
 def require_auth(request: Request):
     if not request.session.get("authenticated"):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
@@ -242,6 +306,8 @@ async def internal_metrics():
     events_by_source: dict[str, int] = {}
     events_today = 0
     location_points = 0
+    distance_today_km = 0.0
+    distance_7d_km = 0.0
     scraper_health: list[tuple[str, int, int]] = []
     try:
         db.execute(text("SELECT 1"))
@@ -256,6 +322,18 @@ async def internal_metrics():
         end_of_day = datetime.combine(today, time.max)
         events_today = db.query(Event).filter(Event.time >= start_of_day, Event.time <= end_of_day).count()
         location_points = db.query(LocationHistory).count()
+
+        today_cutoff = _vancouver_today_start_utc()
+        week_cutoff = datetime.utcnow() - timedelta(days=7)
+        week_rows = (
+            db.query(LocationHistory)
+            .filter(LocationHistory.timestamp >= week_cutoff)
+            .order_by(LocationHistory.timestamp.asc())
+            .all()
+        )
+        _, distance_7d_km = _filter_track_and_distance(week_rows)
+        today_rows = [r for r in week_rows if r.timestamp >= today_cutoff]
+        _, distance_today_km = _filter_track_and_distance(today_rows)
 
         scraper_rows = (
             db.query(ScraperStatus)
@@ -282,6 +360,8 @@ async def internal_metrics():
         events_today=events_today,
         location_points=location_points,
         scraper_health=scraper_health,
+        distance_today_km=distance_today_km,
+        distance_7d_km=distance_7d_km,
     )
     return PlainTextResponse(content=content, media_type="text/plain; version=0.0.4; charset=utf-8")
 
@@ -477,8 +557,8 @@ async def update_location(loc: MobileLocation):
     latest_mobile_location["lat"] = loc.lat
     latest_mobile_location["lng"] = loc.lng
     latest_mobile_location["device_type"] = loc.device_type
-    now = datetime.now()
-    latest_mobile_location["updated_at"] = now.isoformat()
+    now = datetime.utcnow()
+    latest_mobile_location["updated_at"] = now.replace(tzinfo=timezone.utc).isoformat()
 
     db = SessionLocal()
     try:
@@ -498,15 +578,54 @@ async def get_location():
     return JSONResponse(content=latest_mobile_location)
 
 
-@app.get("/api/location/history", dependencies=[Depends(require_auth)])
-async def get_location_history(
-    range_type: Literal["day", "week", "month", "year"] = Query("day"),
-):
-    """Returns distance-filtered GPS location history (100% local, zero paid APIs)."""
+@app.get("/api/location/summary", dependencies=[Depends(require_auth)])
+async def get_location_summary():
+    """Returns driven distance in km (comma-formatted to 0,1 km) for today, 7 days, and 30 days."""
     db = SessionLocal()
     try:
-        now = datetime.now()
-        if range_type == "week":
+        now = datetime.utcnow()
+        today_cutoff = _vancouver_today_start_utc()
+        week_cutoff = now - timedelta(days=7)
+        month_cutoff = now - timedelta(days=30)
+
+        month_rows = (
+            db.query(LocationHistory)
+            .filter(LocationHistory.timestamp >= month_cutoff)
+            .order_by(LocationHistory.timestamp.asc())
+            .all()
+        )
+        week_rows = [r for r in month_rows if r.timestamp >= week_cutoff]
+        today_rows = [r for r in week_rows if r.timestamp >= today_cutoff]
+
+        today_pts, today_km = _filter_track_and_distance(today_rows)
+        week_pts, week_km = _filter_track_and_distance(week_rows)
+        _, month_km = _filter_track_and_distance(month_rows)
+
+        return JSONResponse(content={
+            "today_km": today_km,
+            "today_km_formatted": _format_km_comma(today_km),
+            "week_km": week_km,
+            "week_km_formatted": _format_km_comma(week_km),
+            "month_km": month_km,
+            "month_km_formatted": _format_km_comma(month_km),
+            "today_points": len(today_pts),
+            "week_points": len(week_pts),
+        })
+    finally:
+        db.close()
+
+
+@app.get("/api/location/history", dependencies=[Depends(require_auth)])
+async def get_location_history(
+    range_type: Literal["today", "day", "week", "month", "year"] = Query("today"),
+):
+    """Returns distance-filtered GPS location history and total distance in km (100% local, zero paid APIs)."""
+    db = SessionLocal()
+    try:
+        now = datetime.utcnow()
+        if range_type == "today":
+            cutoff = _vancouver_today_start_utc()
+        elif range_type == "week":
             cutoff = now - timedelta(days=7)
         elif range_type == "month":
             cutoff = now - timedelta(days=30)
@@ -522,23 +641,13 @@ async def get_location_history(
             .all()
         )
 
-        def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-            r = 6371000.0
-            phi1, phi2 = math.radians(lat1), math.radians(lat2)
-            dphi = math.radians(lat2 - lat1)
-            dlambda = math.radians(lon2 - lon1)
-            a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
-            return r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+        filtered, distance_km = _filter_track_and_distance(history)
 
-        filtered = []
-        last_pt = None
-        for h in history:
-            pt = {"lat": h.lat, "lng": h.lng, "timestamp": h.timestamp.isoformat()}
-            if last_pt is None or haversine(last_pt["lat"], last_pt["lng"], pt["lat"], pt["lng"]) > 50:
-                filtered.append(pt)
-                last_pt = pt
-
-        return JSONResponse(content=filtered)
+        return JSONResponse(content={
+            "points": filtered,
+            "distance_km": distance_km,
+            "distance_km_formatted": _format_km_comma(distance_km),
+        })
     finally:
         db.close()
 

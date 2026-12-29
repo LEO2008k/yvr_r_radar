@@ -106,6 +106,14 @@
         <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
     </button>
 
+    <!-- Live Mileage HUD Pill (Tablet & Mobile friendly) -->
+    <button id="mileage-hud-btn" title="Open driving mileage & history" class="fixed top-4 right-4 z-[990] flex items-center gap-2.5 px-3.5 py-2 bg-white/90 dark:bg-gray-900/90 backdrop-blur-md rounded-full shadow-lg border border-gray-200 dark:border-gray-700 text-xs font-bold text-gray-800 dark:text-gray-100 hover:scale-[1.02] active:scale-[0.98] transition-transform">
+        <span>🚗</span>
+        <span class="text-emerald-600 dark:text-emerald-400">День: <span id="hud-today-km">0,0</span> км</span>
+        <span class="text-gray-300 dark:text-gray-600">|</span>
+        <span class="text-blue-600 dark:text-blue-400">7д: <span id="hud-week-km">0,0</span> км</span>
+    </button>
+
     <!-- Filters Panel Backdrop -->
     <div id="filters-backdrop" class="fixed inset-0 bg-black/50 z-[995] hidden transition-opacity opacity-0 duration-300"></div>
 
@@ -266,14 +274,32 @@
         </div>
 
         <!-- History Tab Content -->
-        <div id="tab-content-history" class="p-4 overflow-y-auto flex-1 space-y-6 hidden">
+        <div id="tab-content-history" class="p-4 overflow-y-auto flex-1 space-y-5 hidden">
             <div>
-                <h3 class="text-lg font-bold mb-2">Location History</h3>
-                <p class="text-sm text-gray-500 dark:text-gray-400 mb-4">Select a timeframe to view the filtered GPS path of the broadcasting device (100% local, zero paid APIs).</p>
+                <h3 class="text-lg font-bold mb-2">Location History &amp; Пробіг</h3>
+                <p class="text-xs text-gray-500 dark:text-gray-400 mb-3">GPS-маршрут і підрахунок пробігу (100% локально на Raspberry Pi, без платних API).</p>
+
+                <!-- Mileage Summary Cards -->
+                <div class="grid grid-cols-2 gap-2.5 mb-3">
+                    <div class="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800/60">
+                        <div class="text-[10px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">Сьогодні (з 00:00)</div>
+                        <div class="text-2xl font-black text-emerald-600 dark:text-emerald-300 mt-0.5"><span id="km-today">0,0</span> <span class="text-xs font-bold">км</span></div>
+                    </div>
+                    <div class="p-3 rounded-xl bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800/60">
+                        <div class="text-[10px] font-bold uppercase tracking-wider text-blue-700 dark:text-blue-400">За 7 днів</div>
+                        <div class="text-2xl font-black text-blue-600 dark:text-blue-300 mt-0.5"><span id="km-week">0,0</span> <span class="text-xs font-bold">км</span></div>
+                    </div>
+                </div>
+
+                <div id="selected-route-distance-card" class="hidden mb-4 p-2.5 rounded-xl bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/60 flex items-center justify-between">
+                    <span class="text-xs font-bold text-amber-800 dark:text-amber-300">🛣️ Вибраний маршрут</span>
+                    <span class="text-base font-black text-amber-700 dark:text-amber-200"><span id="km-selected">0,0</span> км</span>
+                </div>
 
                 <div class="mb-4">
                     <label for="history-range" class="text-[11px] font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-2 block">Timeframe</label>
                     <select id="history-range" class="w-full pl-3 pr-3 py-2 text-sm bg-gray-100 dark:bg-gray-800 border border-gray-300 dark:border-gray-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-900 dark:text-white transition-colors">
+                        <option value="today">Today (from 00:00)</option>
                         <option value="day">Last 24 Hours</option>
                         <option value="week">Last 7 Days</option>
                         <option value="month">Last 30 Days</option>
@@ -865,15 +891,44 @@
                 );
             });
 
-            // Broadcast Location
+            // Broadcast Location (with Screen Wake Lock for Tablet use & 4s throttle)
             const broadcastBtn = document.getElementById('broadcast-toggle');
+            let wakeLockSentinel = null;
+            let lastBroadcastSentAt = 0;
+
+            async function acquireWakeLock() {
+                if (!('wakeLock' in navigator)) return;
+                try {
+                    wakeLockSentinel = await navigator.wakeLock.request('screen');
+                } catch (_) {
+                    // Browser or battery saver declined wake lock; GPS still works while screen stays on
+                }
+            }
+
+            async function releaseWakeLock() {
+                if (wakeLockSentinel) {
+                    try { await wakeLockSentinel.release(); } catch (_) {}
+                    wakeLockSentinel = null;
+                }
+            }
+
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'visible' && broadcastWatchId !== null) {
+                    acquireWakeLock();
+                }
+            });
+
             function startBroadcasting() {
                 if (!navigator.geolocation) return;
                 broadcastBtn.classList.add('bg-emerald-50', 'dark:bg-emerald-900/30', 'border-emerald-300', 'dark:border-emerald-700');
-                broadcastBtn.innerHTML = '📡 Broadcasting...';
+                broadcastBtn.innerHTML = '📡 Broadcasting... (Screen Awake)';
                 localStorage.setItem('broadcastLocation', 'true');
+                acquireWakeLock();
                 broadcastWatchId = navigator.geolocation.watchPosition(
                     async (position) => {
+                        const nowMs = Date.now();
+                        if (nowMs - lastBroadcastSentAt < 4000) return;
+                        lastBroadcastSentAt = nowMs;
                         const deviceType = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent) ? 'mobile' : 'desktop';
                         await fetch('/api/location', {
                             method: 'POST',
@@ -897,6 +952,7 @@
                     if (broadcastWatchId !== null) {
                         navigator.geolocation.clearWatch(broadcastWatchId);
                         broadcastWatchId = null;
+                        releaseWakeLock();
                         broadcastBtn.innerHTML = '📱 Broadcast Location';
                         broadcastBtn.classList.remove('bg-emerald-50', 'dark:bg-emerald-900/30', 'border-emerald-300', 'dark:border-emerald-700');
                         localStorage.setItem('broadcastLocation', 'false');
@@ -906,6 +962,28 @@
                 });
                 if (localStorage.getItem('broadcastLocation') === 'true') startBroadcasting();
             }
+
+            // Mileage Summary Fetcher (comma format: e.g. 124,7 км)
+            async function fetchMileageSummary() {
+                try {
+                    const res = await fetch('/api/location/summary');
+                    if (!res.ok) return;
+                    const data = await res.json();
+                    const todayStr = data.today_km_formatted || '0,0';
+                    const weekStr = data.week_km_formatted || '0,0';
+                    const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+                    setTxt('hud-today-km', todayStr);
+                    setTxt('hud-week-km', weekStr);
+                    setTxt('km-today', todayStr);
+                    setTxt('km-week', weekStr);
+                } catch (e) {
+                    console.error("Failed to load mileage summary", e);
+                }
+            }
+            fetchMileageSummary();
+            setInterval(() => {
+                if (!document.hidden) fetchMileageSummary();
+            }, 30000);
 
             // Poll Admin Location
             setInterval(async () => {
@@ -949,32 +1027,48 @@
                 tabBtnHistory.classList.add('text-gray-500');
             });
 
-            tabBtnHistory?.addEventListener('click', () => {
+            function switchToHistoryTab() {
                 tabContentHistory.classList.remove('hidden');
                 tabContentRadar.classList.add('hidden');
                 tabBtnHistory.classList.add('text-blue-600', 'border-b-2', 'border-blue-600', 'dark:text-blue-400', 'dark:border-blue-400', 'bg-gray-50', 'dark:bg-gray-800/50');
                 tabBtnHistory.classList.remove('text-gray-500');
                 tabBtnRadar.classList.remove('text-blue-600', 'border-b-2', 'border-blue-600', 'dark:text-blue-400', 'dark:border-blue-400', 'bg-gray-50', 'dark:bg-gray-800/50');
                 tabBtnRadar.classList.add('text-gray-500');
+                fetchMileageSummary();
+            }
+
+            tabBtnHistory?.addEventListener('click', switchToHistoryTab);
+            document.getElementById('mileage-hud-btn')?.addEventListener('click', () => {
+                openPanel();
+                switchToHistoryTab();
             });
 
             // Location History (100% Free, Zero Google Roads API)
             const showHistoryBtn = document.getElementById('show-history-btn');
             const clearHistoryBtn = document.getElementById('clear-history-btn');
+            const selectedDistCard = document.getElementById('selected-route-distance-card');
+            const selectedDistEl = document.getElementById('km-selected');
 
             clearHistoryBtn?.addEventListener('click', () => {
                 historyLayerGroup.clearLayers();
+                selectedDistCard?.classList.add('hidden');
             });
 
             showHistoryBtn?.addEventListener('click', async () => {
                 showHistoryBtn.innerHTML = '⏳ Loading...';
                 try {
-                    const range = document.getElementById('history-range')?.value || 'day';
+                    const range = document.getElementById('history-range')?.value || 'today';
                     const res = await fetch(`/api/location/history?range_type=${encodeURIComponent(range)}`);
                     if (!res.ok) throw new Error("Failed to fetch");
-                    const data = await res.json();
+                    const payload = await res.json();
+                    const data = Array.isArray(payload) ? payload : (payload.points || []);
+                    const distFmt = payload.distance_km_formatted || '0,0';
 
                     historyLayerGroup.clearLayers();
+                    fetchMileageSummary();
+
+                    if (selectedDistEl) selectedDistEl.textContent = distFmt;
+                    selectedDistCard?.classList.remove('hidden');
 
                     if (data.length === 0) {
                         alert("No location history available for the selected timeframe.");
