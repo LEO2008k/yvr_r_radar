@@ -118,10 +118,64 @@
       "options": { "colorMode": "background", "graphMode": "none" }
     },
     {
+      "id": 15,
+      "type": "stat",
+      "title": "🚗 Пробіг Сьогодні (km)",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "yvrr_distance_today_km", "refId": "A" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "lengthkm",
+          "decimals": 1,
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] }
+        }
+      },
+      "options": { "colorMode": "value", "graphMode": "area" }
+    },
+    {
+      "id": 16,
+      "type": "stat",
+      "title": "🗓️ Пробіг за 7 днів (km)",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "yvrr_distance_7d_km", "refId": "A" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "lengthkm",
+          "decimals": 1,
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] }
+        }
+      },
+      "options": { "colorMode": "value", "graphMode": "area" }
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "📈 Пробіг у часі (Сьогодні та 7 днів, km)",
+      "gridPos": { "h": 4, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "yvrr_distance_today_km", "legendFormat": "Сьогодні (km)", "refId": "A" },
+        { "expr": "yvrr_distance_7d_km", "legendFormat": "За 7 днів (km)", "refId": "B" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "lengthkm",
+          "decimals": 1,
+          "custom": { "fillOpacity": 15, "lineWidth": 2 }
+        }
+      }
+    },
+    {
       "id": 7,
       "type": "timeseries",
       "title": "YVR Radar Containers — RAM Usage",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
@@ -141,7 +195,7 @@
       "id": 8,
       "type": "timeseries",
       "title": "YVR Radar Containers — CPU Usage (%)",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
@@ -161,7 +215,7 @@
       "id": 9,
       "type": "timeseries",
       "title": "Events Stored by Source",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
@@ -180,7 +234,7 @@
       "id": 10,
       "type": "timeseries",
       "title": "HTTP Requests by Route & Status (req/min)",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
@@ -200,7 +254,7 @@
       "id": 11,
       "type": "timeseries",
       "title": "Auth Login Attempts & Security Events",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
@@ -224,7 +278,7 @@
       "id": 12,
       "type": "timeseries",
       "title": "YVR Radar Containers — Network RX / TX",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
@@ -249,7 +303,7 @@
       "id": 13,
       "type": "logs",
       "title": "Loki — YVR Radar Auth & Security Logs",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 28 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 32 },
       "datasource": { "type": "loki", "uid": "loki" },
       "targets": [
         {
@@ -270,7 +324,7 @@
       "id": 14,
       "type": "logs",
       "title": "Loki — YVR Radar Caddy HTTPS Access Logs",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 28 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 32 },
       "datasource": { "type": "loki", "uid": "loki" },
       "targets": [
         {
